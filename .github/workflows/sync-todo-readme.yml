@@ -28,8 +28,13 @@ jobs:
           def git(*args):
               return subprocess.check_output(["git", *args], text=True, encoding="utf-8")
 
-          def normalize(message):
-              return re.sub(r"\s+", " ", message.strip()).strip()
+          def compact(text):
+              return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+          def todo_message(line):
+              text = line.split("#", 1)[1].strip()
+              text = re.sub(r"^TODO\b\s*:?\s*", "", text, flags=re.IGNORECASE)
+              return re.sub(r"\s+", " ", text).strip()
 
           all_python_files = [
               path for path in pathlib.Path(".").rglob("*.py")
@@ -73,11 +78,10 @@ jobs:
           def extract_todos(source):
               todos = {}
               for line_number, line in enumerate(source.splitlines(), start=1):
-                  match = re.match(r"^\s*#\s*TODO(?:\([^)]*\))?\s*:?\s*(.*?)\s*$", line)
-                  if match:
-                      message = normalize(match.group(1))
+                  if re.match(r"^\s*#\s*TODO\b", line):
+                      message = todo_message(line)
                       if message:
-                          todos.setdefault(message, []).append(line_number)
+                          todos.setdefault(compact(message), []).append((line_number, message))
               return todos
 
           def show_ref(ref, path):
@@ -114,33 +118,34 @@ jobs:
               if file_path not in changed_python_files:
                   continue
 
-              readme_message = normalize(match.group("message"))
+              readme_message = match.group("message")
+              readme_key = compact(readme_message)
               main_todos = todos_for("origin/main", file_path, main_cache)
               dev_todos = todos_for("HEAD", file_path, dev_cache)
 
-              if readme_message in dev_todos:
-                  new_line_number = dev_todos[readme_message][0]
+              if readme_key in dev_todos:
+                  new_line_number, code_message = dev_todos[readme_key][0]
                   lines[index] = (
                       f"{match.group('prefix')}{file_path}:{new_line_number}"
                       f"{match.group('middle')}{match.group('message')}{match.group('suffix')}"
                   )
-                  updated_entries.append((file_path, readme_message, match.group("line"), new_line_number))
-                  matched_dev_messages.add((file_path, readme_message))
-              elif readme_message in main_todos:
+                  updated_entries.append((file_path, readme_message.strip(), match.group("line"), new_line_number))
+                  matched_dev_messages.add((file_path, readme_key))
+              elif readme_key in main_todos:
                   removed_indices.add(index)
               else:
                   raise SystemExit(
-                      f"Unmatched README TODO for changed file {file_path}: {readme_message!r}"
+                      f"Unmatched README TODO for changed file {file_path}: {readme_message.strip()!r}"
                   )
 
           new_entries = []
           for file_path in changed_python_files:
               main_todos = todos_for("origin/main", file_path, main_cache)
               dev_todos = todos_for("HEAD", file_path, dev_cache)
-              for message, line_numbers in dev_todos.items():
-                  if (file_path, message) in matched_dev_messages or message in main_todos:
+              for message_key, line_items in dev_todos.items():
+                  if (file_path, message_key) in matched_dev_messages or message_key in main_todos:
                       continue
-                  for line_number in line_numbers:
+                  for line_number, message in line_items:
                       new_entries.append((
                           file_path,
                           line_number,
