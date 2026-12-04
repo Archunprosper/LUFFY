@@ -1,0 +1,188 @@
+name: Sync TODO README from dev
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-readme:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev branch
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Search Python TODOs and sync README
+        run: |
+          git fetch origin main:refs/remotes/origin/main
+          python - <<'PY'
+          import pathlib
+          import re
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, encoding="utf-8")
+
+          def normalize(message):
+              return re.sub(r"\s+", " ", message.strip()).strip()
+
+          all_python_files = [
+              path for path in pathlib.Path(".").rglob("*.py")
+              if ".git" not in path.parts
+          ]
+          total_todo_comments = 0
+          for path in all_python_files:
+              try:
+                  source = path.read_text(encoding="utf-8")
+              except OSError:
+                  continue
+              total_todo_comments += sum(
+                  1 for line in source.splitlines()
+                  if re.match(r"^\s*#\s*TODO\b", line)
+              )
+          print(f"Searched {len(all_python_files)} .py files; found {total_todo_comments} TODO comment line(s).")
+
+          readme_path = pathlib.Path("README.md")
+          readme_text = readme_path.read_text(encoding="utf-8")
+          lines = readme_text.splitlines(keepends=True)
+
+          title = "### 📝 Complete TODO List"
+          title_indices = [index for index, line in enumerate(lines) if line.strip() == title]
+          if len(title_indices) != 1:
+              raise SystemExit(f"Expected exactly one TODO section title, found {len(title_indices)}")
+          title_index = title_indices[0]
+
+          def section_end(start):
+              for index in range(start + 1, len(lines)):
+                  if re.match(r"^#{1,6}\s+", lines[index]):
+                      return index
+              return len(lines)
+
+          end_index = section_end(title_index)
+          changed_python_files = [
+              path for path in git("diff", "--name-only", "origin/main...HEAD").splitlines()
+              if path.endswith(".py")
+          ]
+          print("Changed Python files introduced by main-to-dev:", changed_python_files)
+
+          def extract_todos(source):
+              todos = {}
+              for line_number, line in enumerate(source.splitlines(), start=1):
+                  match = re.match(r"^\s*#\s*TODO(?:\([^)]*\))?\s*:?\s*(.*?)\s*$", line)
+                  if match:
+                      message = normalize(match.group(1))
+                      if message:
+                          todos.setdefault(message, []).append(line_number)
+              return todos
+
+          def show_ref(ref, path):
+              try:
+                  return git("show", f"{ref}:{path}")
+              except subprocess.CalledProcessError:
+                  return ""
+
+          main_cache = {}
+          dev_cache = {}
+
+          def todos_for(ref, path, cache):
+              if path not in cache:
+                  cache[path] = extract_todos(show_ref(ref, path))
+              return cache[path]
+
+          bullet_regex = re.compile(
+              r"^(?P<prefix>\s*[-*]\s*\[[ xX]\]\s*\*\*)"
+              r"(?P<path>[^*]+?):(?P<line>\d+)"
+              r"(?P<middle>\*\*\s*-\s*)"
+              r"(?P<message>.*?)(?P<suffix>\s*)$"
+          )
+
+          removed_indices = set()
+          updated_entries = []
+          matched_dev_messages = set()
+
+          for index in range(title_index + 1, end_index):
+              match = bullet_regex.match(lines[index])
+              if not match:
+                  continue
+
+              file_path = match.group("path").strip()
+              if file_path not in changed_python_files:
+                  continue
+
+              readme_message = normalize(match.group("message"))
+              main_todos = todos_for("origin/main", file_path, main_cache)
+              dev_todos = todos_for("HEAD", file_path, dev_cache)
+
+              if readme_message in dev_todos:
+                  new_line_number = dev_todos[readme_message][0]
+                  lines[index] = (
+                      f"{match.group('prefix')}{file_path}:{new_line_number}"
+                      f"{match.group('middle')}{match.group('message')}{match.group('suffix')}"
+                  )
+                  updated_entries.append((file_path, readme_message, match.group("line"), new_line_number))
+                  matched_dev_messages.add((file_path, readme_message))
+              elif readme_message in main_todos:
+                  removed_indices.add(index)
+              else:
+                  raise SystemExit(
+                      f"Unmatched README TODO for changed file {file_path}: {readme_message!r}"
+                  )
+
+          new_entries = []
+          for file_path in changed_python_files:
+              main_todos = todos_for("origin/main", file_path, main_cache)
+              dev_todos = todos_for("HEAD", file_path, dev_cache)
+              for message, line_numbers in dev_todos.items():
+                  if (file_path, message) in matched_dev_messages or message in main_todos:
+                      continue
+                  for line_number in line_numbers:
+                      new_entries.append((
+                          file_path,
+                          line_number,
+                          f"- [ ] **{file_path}:{line_number}** - {message}\n"
+                      ))
+
+          if removed_indices:
+              lines = [line for index, line in enumerate(lines) if index not in removed_indices]
+
+          title_index = next(index for index, line in enumerate(lines) if line.strip() == title)
+          end_index = section_end(title_index)
+
+          for file_path, line_number, bullet in sorted(new_entries, key=lambda item: (item[0], item[1]), reverse=True):
+              insert_at = end_index
+              for index in range(title_index + 1, end_index):
+                  match = bullet_regex.match(lines[index])
+                  if match:
+                      existing_key = (match.group("path").strip(), int(match.group("line")))
+                      if existing_key > (file_path, line_number):
+                          insert_at = index
+                          break
+              lines.insert(insert_at, bullet)
+              end_index += 1
+
+          readme_path.write_text("".join(lines), encoding="utf-8")
+          print(f"Updated {len(updated_entries)} line number(s); removed {len(removed_indices)} completed TODO(s); added {len(new_entries)} new TODO(s).")
+          for entry in updated_entries:
+              print("UPDATED:", entry)
+          for index in sorted(removed_indices):
+              print("REMOVED_INDEX:", index)
+          for entry in new_entries:
+              print("ADDED:", entry[:2])
+          PY
+
+      - name: Commit and push README update to dev
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "README.md is already up to date."
+            exit 0
+          fi
+          git commit -m "docs: sync TODO list with dev implementation"
+          git push origin HEAD:dev
